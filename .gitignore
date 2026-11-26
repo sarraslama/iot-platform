@@ -1,0 +1,40 @@
+# Variables d'environnement (seul .env.example est versionné)
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+*.egg-info/
+
+# Node (dashboard éventuel)
+node_modules/
+dist/
+
+# Spark : checkpoints, metastore, warehouse
+checkpoints/
+spark-checkpoints/
+spark-warehouse/
+metastore_db/
+derby.log
+
+# Airflow local
+airflow/logs/
+airflow/*.db
+airflow/*.cfg
+airflow/standalone_admin_password.txt
+
+# Data lake / exports
+data-lake/
+*.parquet
+
+# Divers
+.DS_Store
+.idea/
+.vscode/
