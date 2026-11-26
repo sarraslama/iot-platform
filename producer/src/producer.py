@@ -22,7 +22,12 @@ import time
 from dataclasses import dataclass
 
 from kafka import KafkaProducer
-from kafka.errors import KafkaError, NoBrokersAvailable
+from kafka.errors import KafkaError
+
+try:  # kafka-python 2.0.x
+    from kafka.errors import NoBrokersAvailable
+except ImportError:  # versions plus récentes
+    NoBrokersAvailable = KafkaError
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
