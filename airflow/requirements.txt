@@ -1,0 +1,3 @@
+pymongo
+pyarrow
+duckdb==1.0.0
