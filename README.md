@@ -15,12 +15,6 @@ quotidienne, contrôle qualité, export Parquet) → **API REST FastAPI**.
                                           upsert idempotent  consolid.    └─ service-proxy (Nginx :8081, bonus)
 ```
 
-> 🚧 Avancement :
-> - [x] Conteneurisation · [x] Ingestion Kafka · [x] Cas limites
-> - [x] Spark Structured Streaming (fenêtres, watermark, sink idempotent, DLQ, alertes, scaling)
-> - [ ] Airflow (DAG de consolidation quotidienne), API REST, bonus
-> - [ ] Réponses aux questions batch/streaming et index ; support de soutenance
-
 | Service | Image / build | Port hôte | Utilisateur d'exécution |
 |---|---|---|---|
 | `service-kafka` | `confluentinc/cp-kafka:7.6.0` (KRaft) | 29092 | `appuser` (image) |
@@ -49,7 +43,7 @@ docker compose ps               # attendre que tous les services soient "healthy
 
 | Accès | URL |
 |---|---|
-| API (Swagger) | http://localhost:3001/docs *(jour 3)* |
+| API (Swagger) | http://localhost:3001/docs |
 | API via Nginx (bonus) | http://localhost:8081/api/capteurs |
 | Airflow | http://localhost:8080 — `admin` / `admin` (cf. `.env`) |
 | MongoDB | `mongosh mongodb://localhost:27017/iot` |
@@ -140,6 +134,18 @@ docker compose exec service-db mongosh iot --quiet --eval \
 # => les fenêtres pleines contiennent exactement 60 mesures (2/s x 30 s) : aucune fenêtre coupée en deux
 ```
 
+### 2.4 Backfill Airflow de 3 jours, exécuté deux fois (partie 4.2)
+
+```bash
+docker compose run --rm service-tests tests/seed_historique.py --jours 3   # 43 200 mesures / jour via Kafka
+sleep 60                                                                   # ingestion par Spark
+./tools/demo_backfill.sh $(date -u -d '-3 days' +%F) $(date -u +%F)        # macOS : date -u -v-3d +%F
+```
+Le script lance `airflow dags backfill … --reset-dagruns` **deux fois** et compare l'empreinte MD5 des
+documents de `consolidations_quotidiennes` : identique, et toujours **un seul fichier Parquet par jour**
+(`data-lake/consolidations/date=AAAA-MM-JJ/consolidation_AAAA-MM-JJ.parquet`).
+Échec définitif d'une tâche → ligne JSON dans `/opt/airflow/logs/alertes_airflow.log`.
+
 ### 2.5 Tests automatisés (sans Docker)
 
 Les briques ont des tests unitaires et d'intégration qui remplacent Kafka par une source fichier et
@@ -148,10 +154,14 @@ MongoDB par `mongomock` :
 ```bash
 python3.10 -m venv .venv && . .venv/bin/activate
 pip install pyspark==3.4.4 pymongo==4.8.0 mongomock pytest fastapi==0.115.0 httpx duckdb pyarrow
-pytest tests/test_streaming.py           # Java 11/17 requis pour Spark
+pytest tests/test_streaming.py tests/test_api.py           # Java 11/17 requis pour Spark
+pip install "apache-airflow==2.9.3" -c https://raw.githubusercontent.com/apache/airflow/constraints-2.9.3/constraints-3.10.txt
+AIRFLOW_HOME=$(mktemp -d) airflow db migrate && AIRFLOW_HOME=... pytest tests/test_dag.py
 ```
 Couverture : parsing des 13 cas de rejet, fenêtres 30 s / 10 s, doublons, tardif intégré / écarté,
-alerte (référence = fenêtre précédente) puis résolution, rejeu idempotent, slots.
+alerte (référence = fenêtre précédente) puis résolution, rejeu idempotent, slots ; DAG (structure,
+retries, bornes depuis la logical date, backfill 3 jours rejoué deux fois, contrôle qualité bloquant,
+callback) ; API (routes, filtres, pagination, tri).
 
 ---
 
@@ -215,6 +225,15 @@ alerte (référence = fenêtre précédente) puis résolution, rejeu idempotent,
 - Une instance surnuméraire reste en **standby** et prend le relais si un bail expire.
 - **Compromis** : changer `SPARK_INSTANCES` crée de nouveaux checkpoints et retraite le topic depuis
   `earliest`. C'est sans effet sur le résultat (idempotence), mais coûteux en calcul.
+
+### ADR-08 — Airflow « tout-en-un » : SQLite + SequentialExecutor
+- La contrainte « six services » exclut un PostgreSQL dédié. Le webserver et le scheduler tournent
+  dans le même conteneur, avec une métabase SQLite sur volume. Le DAG est séquentiel
+  (`max_active_runs=1`), ce qui convient.
+- **Compromis** : pas de parallélisme de tâches. Un `database is locked` reste possible si un backfill
+  tourne en même temps que le scheduler. En production : PostgreSQL + LocalExecutor ou CeleryExecutor.
+- `catchup=False` par défaut (configurable avec `DAG_CATCHUP`) : au premier démarrage, on n'enchaîne pas
+  des dizaines de runs sans données. La rejouabilité passe par un `airflow dags backfill` explicite.
 
 ### ADR-09 — Collections MongoDB classiques plutôt que Time Series
 - Les collections Time Series n'acceptent pas d'index unique, or l'index unique sur la clé métier
@@ -315,6 +334,62 @@ mutuellement. Le résultat devient faux et instable. Il faudrait alors repartiti
 `(capteur_id, type)` dans Spark (shuffle) dans **une seule** application distribuée, ce qui est
 exactement ce que fait le cluster Spark, et non deux applications indépendantes.
 
+### Q5 — Moyenne batch vs moyenne des fenêtres streaming (partie 4.2)
+Requête de comparaison pour une journée :
+```js
+// mongosh iot
+const d = "2026-11-25", c = "capteur-1", t = "temperature";
+const debut = new Date(d + "T00:00:00Z"), fin = new Date(debut.getTime() + 86400000);
+const batch = db.consolidations_quotidiennes.findOne({date: d, capteur_id: c, type: t}).moyenne;
+const [s] = db.agregats.aggregate([{$match: {capteur_id: c, type: t, fenetre_debut: {$gte: debut, $lt: fin}}},
+  {$group: {_id: null, simple: {$avg: "$moyenne"},
+            ponderee: {$sum: {$multiply: ["$moyenne", "$nb_mesures"]}}, n: {$sum: "$nb_mesures"}}}]).toArray();
+printjson({batch, fenetres_moyenne_simple: s.simple, fenetres_ponderee: s.ponderee / s.n});
+```
+**Elles divergent**, pour plusieurs raisons :
+1. **Événements tardifs au-delà du watermark** : écartés des fenêtres, mais présents dans `mesures`,
+   donc dans le batch. C'est le cas de l'historique injecté par `seed_historique.py`, ou d'un capteur
+   qui se reconnecte après plus d'une minute de coupure.
+2. **Fenêtres à cheval sur minuit** : `[23:59:40, 00:00:10)` mélange deux journées. Selon qu'on
+   rattache la fenêtre par son début ou sa fin, on ajoute ou on retire des mesures de J−1 et de J.
+3. **Pondération** : la moyenne simple des moyennes de fenêtres donne le même poids à une fenêtre de
+   12 mesures (panne, démarrage) qu'à une fenêtre de 60. Il faut pondérer par `nb_mesures`.
+4. **Chevauchement** : avec un pas de 10 s, chaque mesure appartient à **3** fenêtres. Une moyenne
+   pondérée des fenêtres reste proche de la moyenne réelle, mais pondère moins les mesures des bords
+   de la journée.
+5. **Doublons et DLQ** : traités de façon identique des deux côtés (même clé de déduplication), donc
+   pas de divergence de ce côté.
+
+**Source de vérité pour un reporting réglementaire : la consolidation batch.** Elle est calculée sur
+**toutes** les mesures brutes de la journée calendaire, y compris les tardives. Ses bornes sont exactes
+et dérivées de la logical date. Elle passe un **contrôle qualité bloquant**, elle est **rejouable à
+l'identique** (backfill idempotent) et elle est archivée en Parquet immuable et daté. Le streaming sert
+la supervision opérationnelle : il est rapide, mais approché par construction (watermark).
+
+### Q6 — Index composé `{capteur_id: 1, type: 1, fenetre_debut: -1}` (partie 5)
+La requête de l'API `GET /api/capteurs/{id}/agregats?type=…&debut=…&fin=…` est de la forme
+`find({capteur_id: =, type: =, fenetre_debut: {$gte, $lt}}).sort({fenetre_debut: -1}).skip().limit()`.
+- Avec l'index composé, MongoDB descend directement dans la sous-plage `capteur_id = X, type = Y`. Les
+  entrées y sont **déjà triées** par `fenetre_debut` décroissant : il parcourt la plage demandée et
+  s'arrête après `limit` documents (règle **ESR** : Égalité, puis tri, puis plage). Aucun tri en
+  mémoire (`SORT` bloquant), et le nombre de clés examinées est à peu près égal au nombre de documents
+  renvoyés.
+- Avec trois index séparés, le planificateur n'en utilise en général **qu'un seul** (l'intersection
+  d'index est rarement retenue). Il doit lire tous les agrégats du capteur, filtrer `type` après
+  `FETCH`, puis **trier en mémoire** (limite de 100 Mo), et ce coût grandit avec l'historique.
+- **Préfixe d'index** : le même index sert aussi les requêtes sur `{capteur_id}` seul et sur
+  `{capteur_id, type}`. Il ne sert pas une requête sur `type` seul ou `fenetre_debut` seul.
+- **Ordre de tri** : `-1` correspond au tri « plus récent d'abord » de l'API. Pour un tri sur un seul
+  champ, MongoDB peut parcourir l'index dans les deux sens. Le sens compte dès qu'on trie sur
+  plusieurs champs avec des directions mixtes.
+- Sans filtre `type`, l'API envoie `type: {$in: [3 types]}`. MongoDB parcourt alors 3 sous-plages déjà
+  triées et les fusionne (`SORT_MERGE`), toujours sans tri en mémoire.
+- L'index unique `{capteur_id: 1, type: 1, fenetre_debut: 1}` (exigence 3.3) pourrait techniquement
+  servir aussi, puisqu'il est parcourable à l'envers. Les deux sont conservés pour respecter le sujet.
+  C'est un coût d'écriture assumé, à supprimer en production.
+
+---
+
 ## 5. Modèle de données (MongoDB `iot`)
 
 | Collection | Contenu | Écrit par |
@@ -339,7 +414,12 @@ Raisons de rejet DLQ : `json_invalide`, `json_non_objet`, `message_vide`, `champ
 - Rétention : `mesures` grossit d'environ 5 M documents/jour. Il faudrait un TTL après export Parquet
   et une compaction mensuelle (`tools/datalake_duckdb.py --compacter AAAA-MM`).
 
-## 7. Arborescence
+## 7. Bonus réalisés
+- **+2 Nginx non-root** : `service-proxy`, image `nginx-unprivileged`, port interne 8081, rate limiting.
+- **+1 Data lake via DuckDB** : `docker compose exec service-airflow python /opt/airflow/tools/datalake_duckdb.py`
+  (requêtes analytiques sur tout l'historique Parquet, compaction mensuelle).
+
+## 8. Arborescence
 ```
 iot-platform/
 ├── docker-compose.yml          ├── spark/   Dockerfile, jobs/streaming.py
