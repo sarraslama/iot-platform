@@ -152,6 +152,7 @@ services:
       - AIRFLOW__SCHEDULER__DAG_DIR_LIST_INTERVAL=30
     volumes:
       - ./airflow/dags:/opt/airflow/dags:ro
+      - ./tools:/opt/airflow/tools:ro
       - airflow-state:/opt/airflow/state
       - airflow-logs:/opt/airflow/logs
       - data-lake:/opt/airflow/data-lake
